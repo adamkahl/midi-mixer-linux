@@ -22,6 +22,8 @@ Mint/Ubuntu). It supports apt, dnf, pacman and zypper. Run the same command agai
 - **Button: —**: click it, then press a button to bind it as a mute toggle (a note or CC).
 - **+** in the title bar adds a channel and **×** removes one. Settings save to `~/.config/midi-mixer-linux/config.json`.
 - New audio streams from an assigned app get that channel's volume and mute state.
+- Volume popup position: set `MIXER_OSD` to `top`, `middle` or `bottom` (default), optionally with `-left` or
+  `-right`. On Wayland, also set `GDK_BACKEND=x11`.
 - MIDI devices are connected automatically, including ones plugged in later.
 - **Feedback to the controller:** mute buttons light up when muted, and knob LED rings or motor faders
   follow the real volume, including changes made in other apps. If a button doesn't light, set the

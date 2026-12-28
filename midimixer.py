@@ -637,7 +637,10 @@ class Osd(Gtk.Window):
         display = Gdk.Display.get_default()
         geo = (display.get_primary_monitor() or display.get_monitor(0)).get_geometry()
         w, h = max(340, self.get_preferred_width()[1]), self.get_preferred_height()[1]
-        self.move(geo.x + (geo.width - w) // 2, geo.y + geo.height - h - 120)
+        pos = os.environ.get("MIXER_OSD", "bottom")  # top|middle|bottom, optionally -left or -right
+        x = 40 if "left" in pos else geo.width - w - 40 if "right" in pos else (geo.width - w) // 2
+        y = 60 if "top" in pos else (geo.height - h) // 2 if "middle" in pos else geo.height - h - 120
+        self.move(geo.x + x, geo.y + y)
         self.show()
         if self.timer:
             GLib.source_remove(self.timer)
