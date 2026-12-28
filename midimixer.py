@@ -129,6 +129,7 @@ class Audio:
 
     def __init__(self, on_streams):
         self.on_streams, self.streams, self.devs, self.jobs = on_streams, {}, {}, {}
+        self.sinks = {}  # "@sink:<name>" -> description
         self.cv = threading.Condition()
         threading.Thread(target=self._worker, daemon=True).start()
         threading.Thread(target=self._subscribe, daemon=True).start()
@@ -175,6 +176,13 @@ class Audio:
         for t, kind in (("@master", "sink"), ("@mic", "source")):
             if vol := run("pactl", f"get-{kind}-volume", f"@DEFAULT_{kind.upper()}@"):
                 devs[t] = (pct(vol), "yes" in run("pactl", f"get-{kind}-mute", f"@DEFAULT_{kind.upper()}@"))
+        sinks = {}  # every output, virtual ones included
+        for s in json.loads(run("pactl", "-f", "json", "list", "sinks", check=True) or "[]"):
+            key = "@sink:" + s["name"]
+            sinks[key] = s.get("description") or s["name"]
+            vol = max((pct(c["value_percent"]) for c in s.get("volume", {}).values()), default=0)
+            devs[key] = (vol, s.get("mute", False))
+        self.sinks = sinks
         new = {i: v for i, v in streams.items() if i not in self.streams}
         self.streams, self.devs = streams, devs
         GLib.idle_add(self.on_streams, new)
@@ -190,6 +198,10 @@ class Audio:
                 elif t == "@mic" and only is None:
                     run("pactl", "set-source-volume", "@DEFAULT_SOURCE@", f"{vol}%")
                     run("pactl", "set-source-mute", "@DEFAULT_SOURCE@", m)
+            for t in targets:
+                if t.startswith("@sink:") and only is None:
+                    run("pactl", "set-sink-volume", t[6:], f"{vol}%")
+                    run("pactl", "set-sink-mute", t[6:], m)
             for i, (app, name, *_) in list(self.streams.items()):
                 if (only is None or i in only) and owns(app, name, targets, assigned):
                     run("pactl", "set-sink-input-volume", str(i), f"{vol}%")
@@ -374,7 +386,8 @@ class Strip(Gtk.Box):
                             else ("Knob: " if what == "fader" else "Button: ") + nice(key))
         streams = self.app.audio.streams if hasattr(self.app, "audio") else {}
         apps = {**self.app.cfg.get("apps", {}), **{a: n for a, n, *_ in streams.values()}}
-        names = [SPECIAL.get(t) or apps.get(t) or next((n for n in apps.values() if n.lower() == t), t)
+        sinks = self.app.audio.sinks if hasattr(self.app, "audio") else {}
+        names = [SPECIAL.get(t) or sinks.get(t) or apps.get(t) or next((n for n in apps.values() if n.lower() == t), t)
                  for t in self.targets]
         self.pick_label.set_text((names[0] + (f" +{len(names) - 1}" if len(names) > 1 else "") if names
                                   else "Assign") + " ▾")
@@ -407,7 +420,7 @@ class Strip(Gtk.Box):
         running = {a: n for a, n, *_ in self.app.audio.streams.values()}
         names = {**self.app.cfg.get("apps", {}), **running}  # every app that has ever played audio
         for t in self.targets:  # typed names: show once, under the matching app's real name if it has played
-            if t not in names and t not in SPECIAL:
+            if t not in names and t not in SPECIAL and not t.startswith("@sink:"):
                 k = next((k for k in names if names[k].lower() == t), None)
                 names[t] = names.pop(k) if k else t
                 if k in running:
@@ -415,6 +428,14 @@ class Strip(Gtk.Box):
         for t in [*SPECIAL, *sorted(names, key=lambda t: names[t].lower())]:
             cb = Gtk.CheckButton(label=SPECIAL.get(t) or names[t] + ("" if t in running else " (not running)"),
                                  active=t in self.targets)
+            cb.connect("toggled", self._toggle, t)
+            box.add(cb)
+        sinks = dict(self.app.audio.sinks)
+        for t in self.targets:  # an assigned output that is currently absent stays listed, so it can be unticked
+            if t.startswith("@sink:"):
+                sinks.setdefault(t, t[6:] + " (absent)")
+        for t in sorted(sinks, key=lambda t: sinks[t].lower()):
+            cb = Gtk.CheckButton(label="Output: " + sinks[t], active=t in self.targets)
             cb.connect("toggled", self._toggle, t)
             box.add(cb)
         # GTK 3 draws popovers inside the window, so fit the list into the room below this button and let it
