@@ -113,8 +113,12 @@ def die_with_parent():
     ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 
+# pactl, aconnect and aseqdump translate their output, which is parsed here: force it to English
+C_ENV = {**os.environ, "LC_ALL": "C.UTF-8", "LANGUAGE": "C"}
+
+
 def run(*a, check=False):
-    r = subprocess.run(a, capture_output=True, text=True)
+    r = subprocess.run(a, capture_output=True, text=True, env=C_ENV)
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(a[:2])} failed (audio system not ready?)")
     return r.stdout
@@ -155,7 +159,7 @@ class Audio:
         while True:
             while subprocess.run(["pactl", "info"], capture_output=True).returncode:
                 time.sleep(1)
-            p = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True,
+            p = subprocess.Popen(["pactl", "subscribe"], env=C_ENV, stdout=subprocess.PIPE, text=True,
                                  stderr=subprocess.DEVNULL, preexec_fn=die_with_parent)
             self.submit("refresh", self._refresh)  # streams that appeared while we weren't listening
             for line in p.stdout:
@@ -225,7 +229,7 @@ class Midi:
                 or self.asound.snd_seq_open(ctypes.byref(seq), b"default", 1, 0) < 0:  # SND_SEQ_OPEN_OUTPUT
             self.seq = self.p = None
             return False
-        self.p = subprocess.Popen(["stdbuf", "-oL", "aseqdump"], stdout=subprocess.PIPE,
+        self.p = subprocess.Popen(["stdbuf", "-oL", "aseqdump"], env=C_ENV, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, preexec_fn=die_with_parent)
         if not (m := re.search(r"port (\d+):", self.p.stdout.readline())):
             self.p.kill()
