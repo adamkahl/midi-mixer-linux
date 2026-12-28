@@ -18,6 +18,9 @@ Mint/Ubuntu). It supports apt, dnf, pacman and zypper. Run the same command agai
 ## Usage
 - **Assign ▾**: choose what a channel controls: Master output, Microphone, Unassigned apps,
   or any app that is playing audio. A channel can control several targets.
+- **Focused window** (KDE Plasma, needs `kdotool`): a channel with this target controls the focused app.
+  No volume popup is shown for it, as the popup could take the focus.
+- **X-Touch Mini, press a knob** (layer A): assigns the focused app to it; press again to free the channel.
 - **Knob: —**: click it, then move a knob or fader on your controller to bind it (CC or pitch bend).
 - **Button: —**: click it, then press a button to bind it as a mute toggle (a note or CC).
 - **+** in the title bar adds a channel and **×** removes one. Settings save to `~/.config/midi-mixer-linux/config.json`.

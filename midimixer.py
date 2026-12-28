@@ -12,7 +12,7 @@ AUTOSTART = os.path.expanduser("~/.config/autostart/midi-mixer.desktop")
 HERE = os.path.dirname(os.path.realpath(__file__))  # real folder, even when started through a symlink
 ICON_FILE = os.path.join(HERE, "midi-mixer.svg")  # the mixer's own icon (falls back to the theme's volume icon)
 ICON = "midi-mixer" if os.path.exists(ICON_FILE) else "multimedia-volume-control"
-SPECIAL = {"@master": "Master output", "@mic": "Microphone", "@other": "Unassigned apps"}
+SPECIAL = {"@master": "Master output", "@mic": "Microphone", "@other": "Unassigned apps", "@focus": "Focused window"}
 
 # Controllers with a fixed layout. While one is connected the mixer shows exactly these channels.
 # Each control: (label, fader/knob key, mute-button key, default name, default targets). MIDI channel 11 = "10".
@@ -109,6 +109,24 @@ def tidy(cfg):
     return cfg
 
 
+def kdotool(command):
+    """Ask KWin about the active window (KDE Plasma only). Empty if kdotool isn't installed."""
+    return run("kdotool", "getactivewindow", command).strip() if shutil.which("kdotool") else ""
+
+
+def descends(pid, parent):
+    """Is `pid` the process `parent` or one of its children?"""
+    while pid > 1:
+        if pid == parent:
+            return True
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return False
+    return False
+
+
 def die_with_parent():
     ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
@@ -129,6 +147,7 @@ class Audio:
 
     def __init__(self, on_streams):
         self.on_streams, self.streams, self.devs, self.jobs = on_streams, {}, {}, {}
+        self.pids, self.seen = {}, (0, "", set())  # stream -> pid; focus cache
         self.cv = threading.Condition()
         threading.Thread(target=self._worker, daemon=True).start()
         threading.Thread(target=self._subscribe, daemon=True).start()
@@ -164,6 +183,20 @@ class Audio:
             p.wait()
             time.sleep(1)
 
+    def focus(self):
+        """(window class, ids of its audio streams), cached briefly: a fader sends many events."""
+        if time.monotonic() - self.seen[0] > 0.5:
+            pid = kdotool("getwindowpid")
+            pid = int(pid) if pid.isdigit() else 0
+            cls = kdotool("getwindowclassname").lower()
+            if pid == os.getpid() or "midi" in cls:  # our own window or popup: keep the previous target
+                return self.seen[1], self.seen[2]
+            names = {cls, cls.rsplit(".", 1)[-1]} - {""}
+            ids = {i for i, (app, name, *_) in list(self.streams.items())
+                   if names & {app, name.lower()} or (pid > 1 and descends(self.pids.get(i, 0), pid))}
+            self.seen = (time.monotonic(), cls, ids)
+        return self.seen[1], self.seen[2]
+
     def _refresh(self):
         streams = {}  # index -> (app, name, vol, muted)
         for s in json.loads(run("pactl", "-f", "json", "list", "sink-inputs", check=True) or "[]"):
@@ -171,6 +204,7 @@ class Audio:
             app = program(p.get("application.process.binary") or p.get("application.name") or "?").lower()
             vol = max((pct(c["value_percent"]) for c in s.get("volume", {}).values()), default=0)
             streams[s["index"]] = (app, p.get("application.name") or app, vol, s.get("mute", False))
+            self.pids[s["index"]] = int(p.get("application.process.id") or 0)
         devs = {}  # default output/input, if there is one (a failed reading is skipped, never taken as 0%)
         for t, kind in (("@master", "sink"), ("@mic", "source")):
             if vol := run("pactl", f"get-{kind}-volume", f"@DEFAULT_{kind.upper()}@"):
@@ -190,6 +224,10 @@ class Audio:
                 elif t == "@mic" and only is None:
                     run("pactl", "set-source-volume", "@DEFAULT_SOURCE@", f"{vol}%")
                     run("pactl", "set-source-mute", "@DEFAULT_SOURCE@", m)
+            if "@focus" in targets and only is None:
+                for i in self.focus()[1]:
+                    run("pactl", "set-sink-input-volume", str(i), f"{vol}%")
+                    run("pactl", "set-sink-input-mute", str(i), m)
             for i, (app, name, *_) in list(self.streams.items()):
                 if (only is None or i in only) and owns(app, name, targets, assigned):
                     run("pactl", "set-sink-input-volume", str(i), f"{vol}%")
@@ -1103,8 +1141,42 @@ class App(Gtk.ApplicationWindow):
         self.learning = None if self.learning == (strip, what) else (strip, what)
         strip.labels(what if self.learning else None)
 
+    def grab_focus(self, strip):
+        """Give this channel the application of the focused window."""
+        def job():
+            self.audio.seen = (0, "", set())  # always look again
+            cls, ids = self.audio.focus()
+            found = [self.audio.streams[i] for i in ids if i in self.audio.streams]
+            if found:
+                app, name = found[0][0], found[0][1]
+                target = name.lower() if app.startswith("wine") else app  # all Wine games share a binary
+            else:
+                target = cls.rsplit(".", 1)[-1]  # nothing playing yet
+            if target and "midi" not in target:
+                GLib.idle_add(assign, target)
+
+        def assign(target):
+            strip.targets[:] = [target]
+            strip.touched = 0  # take on the app's current level
+            self.save()
+            self.on_streams({})
+            return False
+
+        self.audio.submit("grab", job)
+
     def on_msg(self, key, val, continuous):
         kind = key.split(":")[0]
+        # X-Touch Mini, layer A: pressing knob 1-8 sends notes 0-7
+        if self.profile == "X-TOUCH MINI" and key in [f"note:10:{n}" for n in range(8)]:
+            if val:
+                strip = self.strips[int(key.rsplit(":", 1)[1])]
+                if strip.targets:  # second press: free the channel
+                    strip.targets.clear()
+                    self.save()
+                    self.on_streams({})
+                else:
+                    self.grab_focus(strip)
+            return
         if kind == "pc":  # layer switched: the controller reset its rings and lights, so send them again
             self.on_devices()
             return
@@ -1152,6 +1224,8 @@ class App(Gtk.ApplicationWindow):
                 s.mute.set_active(not s.mute.get_active())
             else:
                 s.feedback()  # CC button released
+                continue
+            if "@focus" in s.targets:  # the popup would steal the focus we are aiming at
                 continue
             self.osd.show_level(s.name.get_text(), ", ".join(s.names), s.scale.get_value(), s.mute.get_active())
 
